@@ -4,13 +4,29 @@ import time
 import uuid
 from pathlib import Path
 from threading import RLock
+from typing import List
 
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.data.preprocessing import NUMERIC_COLUMNS, prepare_dataset, standardize_columns
+from backend.upload_processing import process_kaggle_frames, validate_kaggle_files
+from backend.database import (
+    apply_migration,
+    database_available,
+    get_sales_records,
+    list_ai_runs,
+    list_datasets,
+    list_table,
+    persist_dataset,
+    load_dataset_frame,
+    save_ai_run,
+    save_forecast_run,
+)
+from backend.reports_service import generate_report_files
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_FILE = ROOT / "data" / "raw" / "sales_data.csv"
@@ -36,6 +52,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.on_event("startup")
+def startup_database_setup():
+    apply_migration()
 
 
 def _prune_uploaded_datasets():
@@ -72,7 +93,27 @@ def get_dataset_metadata(dataset_id):
             "date_end": "2024-01-30",
         }
 
-    entry = _uploaded_dataset_entry(dataset_id)
+    try:
+        entry = _uploaded_dataset_entry(dataset_id)
+    except HTTPException:
+        rows = list_datasets()
+        row = next((item for item in rows if item["id"] == dataset_id), None)
+        if not row:
+            raise
+        entry = {
+            "dataset_id": dataset_id,
+            "name": row["name"],
+            "is_uploaded": True,
+            "source_type": row["source_type"],
+            "records": row["record_count"],
+            "stores": row["store_count"],
+            "product_families": row["product_family_count"],
+            "date_start": str(row["date_start"]),
+            "date_end": str(row["date_end"]),
+            "inventory_available": False,
+            "inventory_issue": "Inventory quantities are unavailable for this Kaggle dataset.",
+            "forecast_ready": True,
+        }
     return {
         key: value
         for key, value in entry.items()
@@ -82,8 +123,17 @@ def get_dataset_metadata(dataset_id):
 
 def load_data(dataset_id=None):
     if dataset_id:
-        entry = _uploaded_dataset_entry(dataset_id)
-        df = entry["data"].copy()
+        with dataset_lock:
+            entry = uploaded_datasets.get(dataset_id)
+        if entry:
+            df = entry["data"].copy()
+        else:
+            df = load_dataset_frame(dataset_id)
+            if df.empty:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Uploaded dataset not found or it has no sales records.",
+                )
         df.attrs["dataset_version"] = dataset_id
         return df
 
@@ -399,6 +449,212 @@ async def upload_dataset(file: UploadFile = File(...)):
     return metadata
 
 
+def register_processed_kaggle(dataset_id, name, processed, summary, source_type):
+    prepared = prepare_dataset(processed.rename(columns={
+        "date": "date",
+        "store_id": "store_id",
+        "product_id": "product_id",
+        "demand": "demand",
+        "units_sold": "units_sold",
+    }))
+    if prepared.empty:
+        raise HTTPException(422, "Kaggle preprocessing produced no usable records.")
+
+    metadata = {
+        "dataset_id": dataset_id,
+        "name": name,
+        "is_uploaded": True,
+        "source_type": source_type,
+        "records": summary["records"],
+        "stores": summary["stores"],
+        "product_families": summary["product_families"],
+        "date_start": summary["date_start"],
+        "date_end": summary["date_end"],
+        "target_column": "sales",
+        "target_label": "Sales-based demand",
+        "inventory_available": False,
+        "inventory_issue": summary["inventory_issue"],
+        "forecast_ready": int(prepared["date"].nunique()) >= 14,
+        "forecast_issue": (
+            None if int(prepared["date"].nunique()) >= 14
+            else "At least 14 distinct historical dates are required."
+        ),
+        "duplicate_rows_removed": summary["duplicate_rows_removed"],
+        "missing_values": summary["missing_values"],
+        "columns": [str(column) for column in prepared.columns],
+    }
+
+    try:
+        persistence = persist_dataset(
+            dataset_id,
+            name,
+            source_type,
+            processed,
+            summary,
+        )
+    except Exception as error:
+        persistence = {
+            "persisted": False,
+            "reason": f"Database persistence failed: {type(error).__name__}: {error}",
+        }
+    metadata["database"] = persistence
+
+    with dataset_lock:
+        uploaded_datasets[dataset_id] = {
+            **metadata,
+            "data": prepared,
+            "expires_at": time.monotonic() + UPLOAD_TTL_SECONDS,
+        }
+    return metadata
+
+
+@app.post("/api/datasets/kaggle-upload", status_code=201)
+async def upload_kaggle_dataset(files: List[UploadFile] = File(...)):
+    named_files = {}
+    total_bytes = 0
+    for upload in files:
+        filename = (upload.filename or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if Path(filename).suffix.lower() != ".csv":
+            raise HTTPException(415, f"{filename or 'File'} is not a CSV file.")
+        content = await upload.read(500 * 1024 * 1024 + 1)
+        await upload.close()
+        total_bytes += len(content)
+        if len(content) > 500 * 1024 * 1024:
+            raise HTTPException(413, f"{filename} exceeds the 500 MB limit.")
+        named_files[filename] = io.BytesIO(content)
+    if total_bytes > 500 * 1024 * 1024:
+        raise HTTPException(413, "The combined Kaggle upload exceeds 500 MB.")
+
+    try:
+        frames = validate_kaggle_files(named_files)
+        processed, summary = process_kaggle_frames(frames)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+    dataset_id = "kaggle_store_sales_2013_2017"
+    return register_processed_kaggle(
+        dataset_id,
+        "Kaggle Store Sales 2013-2017",
+        processed,
+        summary,
+        "kaggle",
+    )
+
+
+@app.post("/api/datasets/load-kaggle-local", status_code=201)
+def load_local_kaggle_dataset():
+    base = ROOT / "data" / "kaggle_upload"
+    local_files = {
+        "train.csv": base / "train" / "train.csv",
+        "stores.csv": base / "stores.csv",
+        "transactions.csv": base / "transactions" / "transactions.csv",
+        "oil.csv": base / "oil.csv",
+        "holidays_events.csv": base / "holidays_events.csv",
+    }
+    try:
+        frames = validate_kaggle_files(local_files)
+        processed, summary = process_kaggle_frames(frames)
+    except (ValueError, pd.errors.ParserError) as error:
+        raise HTTPException(422, str(error)) from error
+    return register_processed_kaggle(
+        "kaggle_store_sales_2013_2017",
+        "Kaggle Store Sales 2013-2017",
+        processed,
+        summary,
+        "kaggle",
+    )
+
+
+@app.get("/api/datasets")
+def dataset_history():
+    database_rows = list_datasets()
+    memory_rows = [
+        {
+            "id": key,
+            "name": entry["name"],
+            "source_type": entry.get("source_type", "csv"),
+            "status": "completed",
+            "record_count": entry["records"],
+            "store_count": entry.get("stores"),
+            "product_family_count": entry.get("product_families"),
+            "date_start": entry["date_start"],
+            "date_end": entry["date_end"],
+            "metadata": entry,
+        }
+        for key, entry in uploaded_datasets.items()
+    ]
+    if database_rows:
+        return database_rows
+    return memory_rows
+
+
+@app.get("/api/datasets/{dataset_id}/records")
+def dataset_records(
+    dataset_id: str,
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+):
+    return {
+        "dataset_id": dataset_id,
+        "records": get_sales_records(dataset_id, limit, offset),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@app.get("/api/datasets/{dataset_id}/ai-runs")
+def ai_run_history(dataset_id: str):
+    return list_ai_runs(dataset_id)
+
+
+@app.get("/api/datasets/{dataset_id}/ai-results/{result_type}")
+def ai_result_history(dataset_id: str, result_type: str):
+    try:
+        return list_table(dataset_id, result_type)
+    except ValueError as error:
+        raise HTTPException(404, str(error)) from error
+
+
+@app.post("/api/datasets/{dataset_id}/reports")
+def generate_dataset_reports(dataset_id: str):
+    try:
+        df = load_data(dataset_id)
+    except HTTPException:
+        raise
+    if df.empty:
+        raise HTTPException(404, "Dataset is empty.")
+    metadata = get_dataset_metadata(dataset_id)
+    result = generate_report_files(
+        dataset_id,
+        metadata["name"],
+        df,
+    )
+    return {
+        "dataset_id": dataset_id,
+        "report_id": result["report_id"],
+        "pdf_download": f"/api/reports/download/{dataset_id}/pdf",
+        "excel_download": f"/api/reports/download/{dataset_id}/xlsx",
+        "storage_status": (
+            "Supabase Storage not configured; files are available locally "
+            "and report metadata was saved when PostgreSQL was available."
+        ),
+    }
+
+
+@app.get("/api/reports/download/{dataset_id}/{format}")
+def download_report(dataset_id: str, format: str):
+    output_dir = ROOT / "outputs" / "reports"
+    matches = sorted(output_dir.glob(f"{dataset_id}_*.{format}"), reverse=True)
+    if not matches:
+        raise HTTPException(404, "Generated report not found. Generate it first.")
+    suffix = "pdf" if format == "pdf" else "xlsx"
+    media_type = (
+        "application/pdf" if suffix == "pdf"
+        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    return FileResponse(matches[0], media_type=media_type, filename=matches[0].name)
+
+
 @app.get("/api/datasets/{dataset_id}")
 def uploaded_dataset_metadata(dataset_id: str):
     return get_dataset_metadata(dataset_id)
@@ -703,4 +959,10 @@ def analytics(
     }
 from backend.ai_routes import create_ai_router
 
-app.include_router(create_ai_router(get_filtered_data))
+app.include_router(
+    create_ai_router(
+        get_filtered_data,
+        persist_forecast=save_forecast_run,
+        persist_run=save_ai_run,
+    )
+)

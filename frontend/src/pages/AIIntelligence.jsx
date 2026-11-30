@@ -17,6 +17,10 @@ import api, {
   filterParams,
   getAIReport,
   uploadDataset,
+  uploadKaggleDataset,
+  loadLocalKaggleDataset,
+  getDatasetHistory,
+  getAIRunHistory,
 } from "../services/api";
 
 const COLORS = {
@@ -140,6 +144,9 @@ export default function AIIntelligence({
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [uploadNotice, setUploadNotice] = useState("");
+  const [selectedFiles, setSelectedFiles] = useState([]);
+  const [datasetHistory, setDatasetHistory] = useState([]);
+  const [aiRunHistory, setAIRunHistory] = useState([]);
   const [forecast, setForecast] = useState(null);
   const [performance, setPerformance] = useState(null);
   const [inventory, setInventory] = useState([]);
@@ -153,6 +160,22 @@ export default function AIIntelligence({
     () => filterParams(filters, datasetId),
     [filters, datasetId]
   );
+
+  useEffect(() => {
+    getDatasetHistory()
+      .then(({ data }) => setDatasetHistory(Array.isArray(data) ? data : []))
+      .catch(() => setDatasetHistory([]));
+  }, [uploadNotice]);
+
+  useEffect(() => {
+    if (!datasetId) {
+      setAIRunHistory([]);
+      return;
+    }
+    getAIRunHistory(datasetId)
+      .then(({ data }) => setAIRunHistory(Array.isArray(data) ? data : []))
+      .catch(() => setAIRunHistory([]));
+  }, [datasetId, uploadNotice]);
 
   const handleUpload = async (event) => {
     const file = event.target.files?.[0];
@@ -187,6 +210,68 @@ export default function AIIntelligence({
     } finally {
       setUploading(false);
       event.target.value = "";
+    }
+  };
+
+  const handleKaggleFiles = (files) => {
+    const csvFiles = Array.from(files || []).filter((file) =>
+      file.name.toLowerCase().endsWith(".csv")
+    );
+    setSelectedFiles(csvFiles);
+    setUploadError(csvFiles.length === Array.from(files || []).length
+      ? ""
+      : "Only CSV files can be selected.");
+  };
+
+  const handleMultiUpload = async () => {
+    if (!selectedFiles.length) {
+      setUploadError("Select train.csv, stores.csv, and transactions.csv.");
+      return;
+    }
+    setUploading(true);
+    setUploadError("");
+    setUploadNotice("");
+    try {
+      const { data } = await uploadKaggleDataset(selectedFiles);
+      onDatasetUploaded(data.dataset_id, data);
+      setUploadNotice(
+        `${data.name} processed: ${number(data.records)} sales records, ` +
+        `${number(data.stores)} stores, ${number(data.product_families)} product families.`
+      );
+    } catch (reason) {
+      setUploadError(requestError(reason));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleLoadLocalKaggle = async () => {
+    setUploading(true);
+    setUploadError("");
+    setUploadNotice("");
+    try {
+      const { data } = await loadLocalKaggleDataset();
+      onDatasetUploaded(data.dataset_id, data);
+      setUploadNotice(
+        `Local Kaggle dataset processed: ${number(data.records)} sales records.`
+      );
+    } catch (reason) {
+      setUploadError(requestError(reason));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const generateReports = async () => {
+    if (!datasetId) {
+      setUploadError("Select a dataset before generating reports.");
+      return;
+    }
+    try {
+      await api.post(`/api/datasets/${encodeURIComponent(datasetId)}/reports`);
+      setUploadNotice("PDF and Excel reports generated.");
+    } catch (reason) {
+      setUploadError(requestError(reason));
     }
   };
 
@@ -496,11 +581,11 @@ export default function AIIntelligence({
               style={styles.select}
             >
               <option value="">Original historical dataset</option>
-              {datasetId && (
-                <option value={datasetId}>
-                  {datasetMeta?.name || "Uploaded dataset"}
+              {datasetHistory.map((dataset) => (
+                <option key={dataset.id} value={dataset.id}>
+                  {dataset.name}
                 </option>
-              )}
+              ))}
             </select>
           </label>
           <label style={styles.controlField}>
@@ -513,7 +598,48 @@ export default function AIIntelligence({
               style={styles.fileInput}
             />
           </label>
+          <label
+            style={styles.controlField}
+            onDragOver={(event) => event.preventDefault()}
+            onDrop={(event) => {
+              event.preventDefault();
+              handleKaggleFiles(event.dataTransfer.files);
+            }}
+          >
+            <span style={styles.smallLabel}>Upload Kaggle CSV set</span>
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              multiple
+              onChange={(event) => handleKaggleFiles(event.target.files)}
+              disabled={uploading}
+              style={styles.fileInput}
+            />
+            <button
+              type="button"
+              onClick={handleMultiUpload}
+              disabled={uploading || selectedFiles.length === 0}
+              style={styles.actionButton}
+            >
+              Process Kaggle files
+            </button>
+            <button
+              type="button"
+              onClick={handleLoadLocalKaggle}
+              disabled={uploading}
+              style={styles.actionButton}
+            >
+              Load local Kaggle dataset
+            </button>
+          </label>
         </div>
+        {selectedFiles.length > 0 && (
+          <div style={styles.note}>
+            Selected: {selectedFiles.map((file) =>
+              `${file.name} (${(file.size / 1024).toFixed(1)} KB)`
+            ).join(", ")}
+          </div>
+        )}
         <p style={styles.note}>
           Required: Date, Store ID, Product ID, and Demand (or Units Sold).
           Inventory Level is optional; without complete inventory values,
@@ -535,6 +661,34 @@ export default function AIIntelligence({
           <div style={styles.note}>
             {datasetMeta.duplicate_rows_removed} exact duplicate row(s) were
             removed during preprocessing.
+          </div>
+        )}
+        {aiRunHistory.length > 0 && (
+          <div style={styles.note}>
+            Saved AI runs: {aiRunHistory.slice(0, 5).map((run) =>
+              `${run.run_type} (${String(run.created_at).slice(0, 19)})`
+            ).join(", ")}
+          </div>
+        )}
+        {datasetId && (
+          <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+            <button type="button" onClick={generateReports} style={styles.actionButton}>
+              Generate PDF + Excel
+            </button>
+            <button
+              type="button"
+              onClick={() => window.open(`http://localhost:8000/api/reports/download/${encodeURIComponent(datasetId)}/pdf`)}
+              style={styles.actionButton}
+            >
+              Download PDF
+            </button>
+            <button
+              type="button"
+              onClick={() => window.open(`http://localhost:8000/api/reports/download/${encodeURIComponent(datasetId)}/xlsx`)}
+              style={styles.actionButton}
+            >
+              Download Excel
+            </button>
           </div>
         )}
       </Section>
@@ -1361,6 +1515,14 @@ const styles = {
     padding: 8,
     background: "#fff",
     color: COLORS.text,
+  },
+  actionButton: {
+    border: `1px solid ${COLORS.border}`,
+    borderRadius: 8,
+    background: COLORS.background,
+    color: COLORS.navy,
+    padding: "8px 10px",
+    cursor: "pointer",
   },
   success: {
     padding: 13,
