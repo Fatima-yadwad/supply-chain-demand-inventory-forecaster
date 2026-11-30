@@ -75,6 +75,21 @@ export const uploadDataset = (file) => {
   return api.post("/api/datasets/upload", form);
 };
 
+export const uploadKaggleDataset = (files) => {
+  const form = new FormData();
+  files.forEach((file) => form.append("files", file));
+  return api.post("/api/datasets/kaggle-upload", form);
+};
+
+export const loadLocalKaggleDataset = () =>
+  api.post("/api/datasets/load-kaggle-local");
+
+export const getDatasetHistory = () =>
+  api.get("/api/datasets");
+
+export const getAIRunHistory = (datasetId) =>
+  api.get(`/api/datasets/${encodeURIComponent(datasetId)}/ai-runs`);
+
 export const getAIReport = (period, filters, datasetId) =>
   api.get(`/api/ai/reports/${period}`, {
     params: filterParams(filters, datasetId),

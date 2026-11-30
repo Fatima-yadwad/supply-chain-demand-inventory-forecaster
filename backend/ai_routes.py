@@ -14,7 +14,11 @@ from src.ai.insights_service import (
 )
 
 
-def create_ai_router(get_filtered_data):
+def create_ai_router(
+    get_filtered_data,
+    persist_forecast=None,
+    persist_run=None,
+):
     router = APIRouter(prefix="/api/ai", tags=["AI Intelligence"])
     forecast_cache = OrderedDict()
     forecast_cache_locks = {}
@@ -332,6 +336,21 @@ def create_ai_router(get_filtered_data):
             result["data_source"] = (
                 "Uploaded dataset" if dataset_id else "Historical dataset"
             )
+            if persist_forecast and dataset_id:
+                persist_forecast(
+                    dataset_id,
+                    "forecast",
+                    {
+                        "horizon": horizon,
+                        "product": product,
+                        "category": category,
+                        "store": store,
+                        "region": region,
+                        "selected_product": selected_product,
+                        "selected_store": selected_store,
+                    },
+                    result,
+                )
             return result
         except ValueError as error:
             raise HTTPException(400, str(error))
@@ -482,10 +501,18 @@ def create_ai_router(get_filtered_data):
 
         try:
             results = detect_anomalies(df)
-            return {
+            response = {
                 "count": len(results),
                 "anomalies": results,
             }
+            if persist_run and dataset_id:
+                persist_run(
+                    dataset_id,
+                    "anomaly_detection",
+                    {"product": product, "category": category, "store": store, "region": region},
+                    response,
+                )
+            return response
         except ValueError as error:
             raise HTTPException(400, str(error))
 
@@ -502,7 +529,15 @@ def create_ai_router(get_filtered_data):
         )
 
         try:
-            return generate_insights(df)
+            response = generate_insights(df)
+            if persist_run and dataset_id:
+                persist_run(
+                    dataset_id,
+                    "insights",
+                    {"product": product, "category": category, "store": store, "region": region},
+                    response,
+                )
+            return response
         except ValueError as error:
             raise HTTPException(400, str(error))
 
