@@ -108,24 +108,49 @@ function ReportTable({ rows, label, valueLabel = "Demand" }) {
     return <EmptyState>No report rows are available for this period.</EmptyState>;
   }
 
+  const numericValues = rows.map((row) => Number(row.demand) || 0);
+  const maxValue = Math.max(...numericValues, 0);
+  const chartRows = rows.slice(0, 8);
+
   return (
-    <div style={styles.tableWrap}>
-      <table style={styles.table}>
-        <thead>
-          <tr>
-            <th>{label}</th>
-            <th>{valueLabel}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row) => (
-            <tr key={row.name}>
-              <td>{row.name}</td>
-              <td>{number(row.demand)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <div className="ai-visual-list" role="group" aria-label={`${label} visual summary`}>
+      <div className="ai-visual-list-head">
+        <span>{label}</span>
+        <span>{valueLabel}</span>
+      </div>
+
+      {chartRows.map((row, index) => {
+        const value = Number(row.demand) || 0;
+        const width = maxValue > 0 ? Math.max(3, (value / maxValue) * 100) : 0;
+
+        return (
+          <div
+            className="ai-visual-row"
+            key={`${row.name}-${index}`}
+            title={`${row.name}: ${number(value)}`}
+          >
+            <div className="ai-visual-label" title={row.name}>
+              {row.name}
+            </div>
+            <div className="ai-visual-track">
+              <div
+                className="ai-visual-bar"
+                style={{ width: `${width}%` }}
+              />
+            </div>
+            <strong className="ai-visual-value">{number(value)}</strong>
+          </div>
+        );
+      })}
+
+      {rows.length > chartRows.length && (
+        <div className="ai-visual-foot">
+          Showing top {chartRows.length} of {rows.length} items
+        </div>
+      )}
+    </div>
+  );
+
     </div>
   );
 }
