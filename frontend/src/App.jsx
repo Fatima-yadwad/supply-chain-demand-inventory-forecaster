@@ -1072,142 +1072,175 @@ export default function App() {
         --navy:#17283F;
         --copper:#C47D48;
         --ivory:#F8F6F1;
-        min-height:100vh;
-        display:flex;
 
-  background-color:var(--ivory);
+.siq-app {
+  height: 100vh;
+  min-height: 100vh;
+  display: flex;
+  overflow: hidden;
+  background-color: var(--ivory);
   background-image:
     linear-gradient(rgba(248,246,241,0.72), rgba(248,246,241,0.72)),
     url("${heroImage}");
-
-  background-size:cover;
-  background-position:center;
-  background-repeat:no-repeat;
-  background-attachment:fixed;
-
-  color:#24364a;
-  font-family:Inter,Arial,sans-serif;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+  color: #24364a;
+  font-family: Inter, Arial, sans-serif;
 }
-        .siq-sidebar {
-          width:245px;
-          flex-shrink:0;
-          min-height:100vh;
-          padding:26px 16px;
-          background:var(--navy);
-          color:white;
-          display:flex;
-          flex-direction:column;
-        }
-        .siq-brand {display:flex;gap:12px;align-items:center;padding:0 8px 38px}
-        .siq-brand-icon {
-          width:40px;height:40px;border-radius:10px;
-          display:grid;place-items:center;background:var(--copper);
-          font-size:22px;font-weight:800;
-        }
-        .siq-brand h2 {margin:0;font-size:20px}
-        .siq-brand span {color:#c0cbd5;font-size:11px}
-        .siq-nav-heading {font-size:10px;letter-spacing:1.5px;color:#9cabb9;padding:0 10px 12px}
-        .siq-nav {display:grid;gap:7px}
-        .siq-nav button {
-          text-align:left;border:0;background:transparent;color:#d5dce3;
-          border-radius:8px;padding:13px 12px;cursor:pointer;font-size:13px
-        }
-        .siq-nav button:hover,.siq-nav button.active {background:#31465d;color:white}
-        .siq-nav button.active {border-left:3px solid var(--copper)}
-        .siq-backend-status {margin-top:auto;padding:20px 8px 0;color:#c0cbd5;font-size:11px;display:flex;gap:9px;align-items:center}
-        .siq-backend-status span {width:8px;height:8px;background:#65b88a;border-radius:50%}
-        .siq-main {flex:1;min-width:0}
-        .siq-header {
-          padding:25px 34px 20px;background:white;border-bottom:1px solid #e9e4dc;
-          display:flex;justify-content:space-between;align-items:center;gap:15px
-        }
-        .siq-eyebrow {color:var(--copper);font-size:10px;font-weight:800;letter-spacing:1.5px}
-        .siq-header h1 {margin:6px 0 0;color:var(--navy);font-size:25px}
-        .siq-dataset {font-size:12px;color:#788493}
-        .siq-content {padding:25px 34px 45px;max-width:1700px;margin:auto}
-        .siq-filter-panel,.siq-panel {
-          background:white;border:1px solid #e9e4dc;border-radius:12px;
-          padding:21px;margin-bottom:22px;box-shadow:0 3px 14px #17283f08
-        }
-        .siq-panel-heading {display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:17px}
-        .siq-panel-heading h2 {margin:0;color:var(--navy);font-size:16px}
-        .siq-panel-heading p {margin:5px 0 0;color:#84909b;font-size:12px}
-        .siq-filter-hint {color:#8a929a;font-size:11px}
-        .siq-filter-grid {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:15px}
-        .siq-filter {position:relative;min-width:0}
-        .siq-filter-label {display:block;font-size:12px;font-weight:700;margin-bottom:7px;color:#425267}
-        .siq-dropdown-button {
-          width:100%;display:flex;justify-content:space-between;align-items:center;
-          padding:11px 12px;border:1px solid #d9dfe4;border-radius:7px;
-          background:white;color:#34465a;font-size:12px;text-align:left;cursor:pointer
-        }
-        .siq-dropdown-button:hover,.siq-dropdown-button.is-open {border-color:var(--copper)}
-        .siq-chevron {font-size:18px;color:#8b9299}
-        .siq-dropdown-menu {
-          position:absolute;z-index:20;top:68px;left:0;width:100%;min-width:220px;
-          background:white;border:1px solid #ddd;border-radius:9px;
-          box-shadow:0 12px 28px #17283f20;padding:10px
-        }
-        .siq-dropdown-top {display:flex;justify-content:space-between;padding:6px 5px 10px;font-size:12px}
-        .siq-dropdown-top span {color:#84909b}
-        .siq-check-option {display:flex;align-items:center;gap:9px;padding:8px 6px;font-size:12px;cursor:pointer;border-radius:5px}
-        .siq-check-option:hover {background:#f5f2ed}
-        .siq-check-option input {width:15px;height:15px;accent-color:var(--copper);cursor:pointer}
-        .siq-select-all {border-bottom:1px solid #eee;border-radius:0;font-weight:700}
-        .siq-option-list {max-height:190px;overflow-y:auto;padding-top:5px}
-        .siq-dropdown-footer {border-top:1px solid #eee;margin-top:7px;padding-top:8px;display:flex;justify-content:space-between;gap:5px}
-        .siq-dropdown-footer button {border:0;background:transparent;color:#52677a;font-size:11px;cursor:pointer;padding:5px}
-        .siq-dropdown-footer button:last-child {color:var(--copper);font-weight:700}
-        .siq-filter-actions {display:flex;gap:10px;margin-top:19px}
-        .siq-apply-button,.siq-reset-button {border-radius:6px;padding:10px 19px;font-size:12px;font-weight:700;cursor:pointer}
-        .siq-apply-button {border:1px solid var(--navy);background:var(--navy);color:white}
-        .siq-apply-button:disabled {opacity:.6;cursor:wait}
-        .siq-reset-button {border:1px solid #d8dfe5;background:white;color:#536477}
-        .siq-metrics {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:15px;margin-bottom:22px}
-        .siq-metric-card {background:white;border:1px solid #e9e4dc;border-radius:10px;padding:19px;display:flex;flex-direction:column;gap:9px}
-        .siq-metric-label {color:#718091;font-size:12px}
-        .siq-metric-card strong {color:var(--navy);font-size:25px}
-        .siq-metric-card small {color:#929ba4;font-size:10px}
-        .siq-chart-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
-        .siq-chart-grid .siq-panel {min-width:0}
-        .siq-empty,.siq-loading {min-height:180px;display:grid;place-items:center;color:#8b949d;font-size:13px}
-        .siq-table-wrap {width:100%;overflow-x:auto}
-        .siq-table {width:100%;border-collapse:collapse;font-size:12px}
-        .siq-table th {text-align:left;background:#f5f2ed;color:#526174;padding:12px;white-space:nowrap}
-        .siq-table td {padding:12px;border-bottom:1px solid #eee9e2;color:#46566a}
-        .siq-table tr:hover td {background:#fbfaf8}
-        .siq-tooltip {background:white;border:1px solid #ddd;border-radius:7px;padding:10px;font-size:12px;box-shadow:0 4px 12px #0001}
-        .siq-model-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:15px}
-        .siq-model-card {padding:18px;border:1px solid #e8e3db;border-radius:9px;display:grid;gap:12px;font-size:12px}
-        .siq-model-card h3 {margin:0;color:var(--navy);font-size:16px}
-        .siq-model-card div {display:flex;justify-content:space-between;color:#718091}
-        .siq-model-card strong {color:#263b50}
-        .siq-note {color:#7e8993;font-size:11px;line-height:1.6;margin-top:16px}
-        .siq-error {padding:13px;background:#fff0ed;color:#9d4038;border-radius:8px;margin-bottom:18px;font-size:13px}
-        @media(max-width:1000px) {
-          .siq-sidebar {width:195px}
-          .siq-filter-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
-          .siq-metrics {grid-template-columns:repeat(2,minmax(0,1fr))}
-        }
-        @media(max-width:700px) {
-          .siq-app {display:block}
-          .siq-sidebar {width:auto;min-height:auto;padding:15px}
-          .siq-brand {padding-bottom:15px}
-          .siq-nav {display:flex;overflow-x:auto}
-          .siq-nav button {white-space:nowrap}
-          .siq-backend-status,.siq-nav-heading {display:none}
-          .siq-header {padding:20px}
-          .siq-content {padding:16px}
-          .siq-chart-grid,.siq-model-grid {grid-template-columns:1fr}
-          .siq-filter-grid {grid-template-columns:1fr 1fr}
-          .siq-dataset {display:none}
-        }
-        @media(max-width:420px) {
-          .siq-filter-grid {grid-template-columns:1fr}
-          .siq-metrics {grid-template-columns:1fr 1fr}
-          .siq-metric-card strong {font-size:19px}
-        }
-      `}</style>
-    </div>
-  );
+
+.siq-sidebar {
+  width: 245px;
+  flex-shrink: 0;
+  height: 100vh;
+  position: fixed;
+  inset: 0 auto 0 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 26px 16px;
+  background: var(--navy);
+  color: white;
+  display: flex;
+  flex-direction: column;
+}
+
+.siq-brand {display:flex;gap:12px;align-items:center;padding:0 8px 38px}
+.siq-brand-icon {
+  width:40px;height:40px;border-radius:10px;
+  display:grid;place-items:center;background:var(--copper);
+  font-size:22px;font-weight:800;
+}
+.siq-brand h2 {margin:0;font-size:20px}
+.siq-brand span {color:#c0cbd5;font-size:11px}
+.siq-nav-heading {font-size:10px;letter-spacing:1.5px;color:#9cabb9;padding:0 10px 12px}
+.siq-nav {display:grid;gap:7px}
+.siq-nav button {
+  text-align:left;border:0;background:transparent;color:#d5dce3;
+  border-radius:8px;padding:13px 12px;cursor:pointer;font-size:13px
+}
+.siq-nav button:hover,.siq-nav button.active {background:#31465d;color:white}
+.siq-nav button.active {border-left:3px solid var(--copper)}
+.siq-backend-status {margin-top:auto;padding:20px 8px 0;color:#c0cbd5;font-size:11px;display:flex;gap:9px;align-items:center}
+.siq-backend-status span {width:8px;height:8px;background:#65b88a;border-radius:50%}
+
+.siq-main {
+  flex: 1;
+  min-width: 0;
+  margin-left: 245px;
+  height: 100vh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.siq-header {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  flex-shrink: 0;
+  padding:25px 34px 20px;background:white;border-bottom:1px solid #e9e4dc;
+  display:flex;justify-content:space-between;align-items:center;gap:15px
+}
+.siq-eyebrow {color:var(--copper);font-size:10px;font-weight:800;letter-spacing:1.5px}
+.siq-header h1 {margin:6px 0 0;color:var(--navy);font-size:25px}
+.siq-dataset {font-size:12px;color:#788493}
+
+.siq-content {
+  padding: 25px 34px 45px;
+  max-width: 1700px;
+  margin: 0 auto;
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.siq-filter-panel,.siq-panel {
+  background:white;border:1px solid #e9e4dc;border-radius:12px;
+  padding:21px;margin-bottom:22px;box-shadow:0 3px 14px #17283f08
+}
+.siq-panel-heading {display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:17px}
+.siq-panel-heading h2 {margin:0;color:var(--navy);font-size:16px}
+.siq-panel-heading p {margin:5px 0 0;color:#84909b;font-size:12px}
+.siq-filter-hint {color:#8a929a;font-size:11px}
+.siq-filter-grid {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:15px}
+.siq-filter {position:relative;min-width:0}
+.siq-filter-label {display:block;font-size:12px;font-weight:700;margin-bottom:7px;color:#425267}
+.siq-dropdown-button {
+  width:100%;display:flex;justify-content:space-between;align-items:center;
+  padding:11px 12px;border:1px solid #d9dfe4;border-radius:7px;
+  background:white;color:#34465a;font-size:12px;text-align:left;cursor:pointer
+}
+.siq-dropdown-button:hover,.siq-dropdown-button.is-open {border-color:var(--copper)}
+.siq-chevron {font-size:18px;color:#8b9299}
+.siq-dropdown-menu {
+  position:absolute;z-index:20;top:68px;left:0;width:100%;min-width:220px;
+  background:white;border:1px solid #ddd;border-radius:9px;
+  box-shadow:0 12px 28px #17283f20;padding:10px
+}
+.siq-dropdown-top {display:flex;justify-content:space-between;padding:6px 5px 10px;font-size:12px}
+.siq-dropdown-top span {color:#84909b}
+.siq-check-option {display:flex;align-items:center;gap:9px;padding:8px 6px;font-size:12px;cursor:pointer;border-radius:5px}
+.siq-check-option:hover {background:#f5f2ed}
+.siq-check-option input {width:15px;height:15px;accent-color:var(--copper);cursor:pointer}
+.siq-select-all {border-bottom:1px solid #eee;border-radius:0;font-weight:700}
+.siq-option-list {max-height:190px;overflow-y:auto;padding-top:5px}
+.siq-dropdown-footer {border-top:1px solid #eee;margin-top:7px;padding-top:8px;display:flex;justify-content:space-between;gap:5px}
+.siq-dropdown-footer button {border:0;background:transparent;color:#52677a;font-size:11px;cursor:pointer;padding:5px}
+.siq-dropdown-footer button:last-child {color:var(--copper);font-weight:700}
+.siq-filter-actions {display:flex;gap:10px;margin-top:19px}
+.siq-apply-button,.siq-reset-button {border-radius:6px;padding:10px 19px;font-size:12px;font-weight:700;cursor:pointer}
+.siq-apply-button {border:1px solid var(--navy);background:var(--navy);color:white}
+.siq-apply-button:disabled {opacity:.6;cursor:wait}
+.siq-reset-button {border:1px solid #d8dfe5;background:white;color:#536477}
+.siq-metrics {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:15px;margin-bottom:22px}
+.siq-metric-card {background:white;border:1px solid #e9e4dc;border-radius:10px;padding:19px;display:flex;flex-direction:column;gap:9px}
+.siq-metric-label {color:#718091;font-size:12px}
+.siq-metric-card strong {color:var(--navy);font-size:25px}
+.siq-metric-card small {color:#929ba4;font-size:10px}
+.siq-chart-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+.siq-chart-grid .siq-panel {min-width:0}
+.siq-empty,.siq-loading {min-height:180px;display:grid;place-items:center;color:#8b949d;font-size:13px}
+.siq-table-wrap {width:100%;overflow-x:auto}
+.siq-table {width:100%;border-collapse:collapse;font-size:12px}
+.siq-table th {text-align:left;background:#f5f2ed;color:#526174;padding:12px;white-space:nowrap}
+.siq-table td {padding:12px;border-bottom:1px solid #eee9e2;color:#46566a}
+.siq-table tr:hover td {background:#fbfaf8}
+.siq-tooltip {background:white;border:1px solid #ddd;border-radius:7px;padding:10px;font-size:12px;box-shadow:0 4px 12px #0001}
+.siq-model-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:15px}
+.siq-model-card {padding:18px;border:1px solid #e8e3db;border-radius:9px;display:grid;gap:12px;font-size:12px}
+.siq-model-card h3 {margin:0;color:var(--navy);font-size:16px}
+.siq-model-card div {display:flex;justify-content:space-between;color:#718091}
+.siq-model-card strong {color:#263b50}
+.siq-note {color:#7e8993;font-size:11px;line-height:1.6;margin-top:16px}
+.siq-error {padding:13px;background:#fff0ed;color:#9d4038;border-radius:8px;margin-bottom:18px;font-size:13px}
+
+@media(max-width:1000px) {
+  .siq-sidebar {width:195px}
+  .siq-main {margin-left:195px}
+  .siq-filter-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .siq-metrics {grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+
+@media(max-width:700px) {
+  .siq-app {display:block;height:auto;min-height:100vh;overflow:visible}
+  .siq-sidebar {position:relative;inset:auto;width:auto;height:auto;min-height:auto;padding:15px;overflow:visible}
+  .siq-main {margin-left:0;height:auto;overflow:visible;display:block}
+  .siq-brand {padding-bottom:15px}
+  .siq-nav {display:flex;overflow-x:auto}
+  .siq-nav button {white-space:nowrap}
+  .siq-backend-status,.siq-nav-heading {display:none}
+  .siq-header {position:sticky;top:0;padding:20px}
+  .siq-content {padding:16px;overflow:visible}
+  .siq-chart-grid,.siq-model-grid {grid-template-columns:1fr}
+  .siq-filter-grid {grid-template-columns:1fr 1fr}
+  .siq-dataset {display:none}
+}
+
+@media(max-width:420px) {
+  .siq-filter-grid {grid-template-columns:1fr}
+  .siq-metrics {grid-template-columns:1fr 1fr}
+  .siq-metric-card strong {font-size:19px}
 }
