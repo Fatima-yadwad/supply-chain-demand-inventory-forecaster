@@ -18,19 +18,21 @@ The platform supports historical dataset analysis and uploaded CSV datasets.
 ### 2. AI Demand Forecasting
 
 - 7-day, 15-day, and 30-day demand forecasting.
-- SARIMAX and seasonal naive forecasting approaches.
-- Chronological model validation.
+- Lag-feature gradient boosting, SARIMAX, and seasonal-naive forecasting.
+- Demand lags (7, 14, and 28 days), rolling statistics, and calendar seasonality.
+- Recursive chronological holdout validation without using validation-period demand as a feature.
 - Model comparison using MAE, RMSE, and WAPE.
 - Automatic selection of the best-performing forecasting approach.
+- Forecast uncertainty intervals where the selected model supports them.
 
 ### AI, Machine Learning & Supply Chain Optimization
 
 **Time-Series Forecasting Models**
 
 - **SARIMAX:** Seasonal time-series forecasting to capture demand trends and seasonality.
-- **Prophet:** Forecasting model designed to capture trends, seasonality, and changing patterns.
+- **Lag-feature gradient boosting:** A shared daily-demand model using recent lags, rolling statistics, calendar seasonality, and available lagged promotion/holiday signals.
 - **Seasonal Naive:** Baseline forecasting model using historical seasonal demand patterns.
-- **Model Evaluation:** Chronological validation and model comparison.
+- **Model Evaluation:** Recursive chronological validation and model comparison; forecasts aggregate the rows selected by the active product, category, store, and region filters.
 
 **Inventory Optimization**
 
@@ -79,6 +81,9 @@ The project includes dedicated Python modules and Jupyter notebooks for forecast
 ### 6. CSV Dataset Upload
 
 - Upload and validate new CSV datasets.
+- Upload limits default to 256 MiB and can be configured with `SUPPLYIQ_MAX_UPLOAD_MB` and `SUPPLYIQ_MAX_KAGGLE_UPLOAD_MB` (1–2048 MiB).
+- CSV sets larger than 20 MiB are processed as background jobs; the interface displays transfer progress and polls processing status.
+- Generic CSV uploads retain a 250,000-row validation limit. Kaggle Store Sales files must be uploaded as a validated Kaggle CSV set.
 - Data preprocessing and schema validation.
 - Analysis using uploaded datasets.
 - Dataset switching between original and uploaded data.
@@ -110,6 +115,7 @@ The project includes dedicated Python modules and Jupyter notebooks for forecast
 
 ### Machine Learning and Analytics
 
+- Scikit-learn HistGradientBoosting
 - SARIMAX
 - Seasonal Naive Forecasting
 - Statistical Model Evaluation

@@ -38,21 +38,24 @@ def detect_anomalies(data):
     results = []
 
     for _, row in anomalies.head(100).iterrows():
+        actual_demand = round(float(row["target_demand"]), 2)
+        expected_demand = round(float(row["rolling_mean"]), 2)
+        spike_score = round(float(row["spike_score"]), 2)
         results.append({
             "date": pd.Timestamp(row["date"]).strftime("%Y-%m-%d"),
             "store_id": str(row["store_id"]),
             "product_id": str(row["product_id"]),
-            "actual_demand": round(
-                float(row["target_demand"]), 2
-            ),
-            "rolling_average": round(
-                float(row["rolling_mean"]), 2
-            ),
-            "spike_score": round(
-                float(row["spike_score"]), 2
+            "actual_demand": actual_demand,
+            "expected_demand": expected_demand,
+            "rolling_average": expected_demand,
+            "spike_score": spike_score,
+            "explanation": (
+                f"Actual demand was {actual_demand} units versus an "
+                f"expected {expected_demand} units based on the prior "
+                f"7-day average (spike score {spike_score})."
             ),
             "severity": (
-                "High" if row["spike_score"] >= 4
+                "High" if spike_score >= 4
                 else "Moderate"
             ),
         })

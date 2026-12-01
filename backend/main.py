@@ -1,7 +1,10 @@
 
-import io
+import logging
+import os
+import tempfile
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import RLock
 from typing import List
@@ -9,10 +12,14 @@ from typing import List
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 
-from src.data.preprocessing import NUMERIC_COLUMNS, prepare_dataset, standardize_columns
+from src.data.preprocessing import (
+    NUMERIC_COLUMNS,
+    prepare_dataset,
+    standardize_columns,
+)
 from backend.upload_processing import process_kaggle_frames, validate_kaggle_files
 from backend.database import (
     apply_migration,
@@ -30,12 +37,44 @@ from backend.reports_service import generate_report_files
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_FILE = ROOT / "data" / "raw" / "sales_data.csv"
-MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+MIB = 1024 * 1024
+
+
+def _upload_limit_bytes(environment_variable, default_mb):
+    try:
+        limit_mb = int(os.getenv(environment_variable, str(default_mb)))
+    except ValueError as error:
+        raise RuntimeError(
+            f"{environment_variable} must be a whole number of megabytes."
+        ) from error
+    if not 1 <= limit_mb <= 2048:
+        raise RuntimeError(
+            f"{environment_variable} must be between 1 and 2048 MB."
+        )
+    return limit_mb * MIB
+
+
+MAX_UPLOAD_BYTES = _upload_limit_bytes("SUPPLYIQ_MAX_UPLOAD_MB", 256)
+MAX_KAGGLE_UPLOAD_BYTES = _upload_limit_bytes(
+    "SUPPLYIQ_MAX_KAGGLE_UPLOAD_MB", 256
+)
 MAX_UPLOAD_ROWS = 250_000
+SYNCHRONOUS_UPLOAD_BYTES = 20 * MIB
 UPLOAD_TTL_SECONDS = 60 * 60
 MAX_UPLOADED_DATASETS = 8
+UPLOAD_JOB_TTL_SECONDS = 24 * 60 * 60
+MAX_ACTIVE_UPLOAD_JOBS = 4
 uploaded_datasets = {}
 dataset_lock = RLock()
+default_dataset = None
+default_dataset_metadata = None
+upload_jobs = {}
+upload_jobs_lock = RLock()
+upload_executor = ThreadPoolExecutor(
+    max_workers=1,
+    thread_name_prefix="supplyiq-upload",
+)
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Supply Chain Demand & Inventory API",
@@ -54,9 +93,126 @@ app.add_middleware(
 )
 
 
+def initialize_default_dataset():
+    """Load and validate the original dataset without requiring persistence."""
+    global default_dataset, default_dataset_metadata
+
+    with dataset_lock:
+        if not DATA_FILE.is_file():
+            raise RuntimeError(
+                f"Default historical dataset not found: {DATA_FILE}"
+            )
+
+        try:
+            data = standardize_columns(
+                pd.read_csv(DATA_FILE, encoding="utf-8-sig")
+            )
+        except (
+            OSError,
+            UnicodeDecodeError,
+            pd.errors.ParserError,
+            ValueError,
+        ) as error:
+            raise RuntimeError(
+                f"Unable to read default historical dataset {DATA_FILE}: {error}"
+            ) from error
+
+        required = {
+            "date",
+            "store_id",
+            "product_id",
+            "category",
+            "region",
+            "demand",
+            "inventory_level",
+        }
+        missing = sorted(required - set(data.columns))
+        if missing:
+            raise RuntimeError(
+                "Default historical dataset is missing required columns: "
+                + ", ".join(missing)
+            )
+        if data.empty:
+            raise RuntimeError("Default historical dataset contains no records.")
+
+        dates = pd.to_datetime(data["date"], errors="coerce")
+        invalid_dates = int(dates.isna().sum())
+        if invalid_dates:
+            raise RuntimeError(
+                "Default historical dataset contains "
+                f"{invalid_dates} missing or invalid date value(s)."
+            )
+        data["date"] = dates.dt.normalize()
+
+        for column in ("store_id", "product_id", "category", "region"):
+            values = data[column].astype("string").str.strip()
+            invalid_values = int((values.isna() | values.eq("")).sum())
+            if invalid_values:
+                raise RuntimeError(
+                    "Default historical dataset contains "
+                    f"{invalid_values} missing {column} value(s)."
+                )
+            data[column] = values.astype(str)
+
+        for column in ("demand", "inventory_level"):
+            values = pd.to_numeric(data[column], errors="coerce")
+            invalid_values = values.isna() | ~np.isfinite(values)
+            if invalid_values.any():
+                raise RuntimeError(
+                    "Default historical dataset contains "
+                    f"{int(invalid_values.sum())} invalid {column} value(s)."
+                )
+            if (values < 0).any():
+                raise RuntimeError(
+                    f"Default historical dataset contains negative {column} values."
+                )
+            data[column] = values
+
+        stat = DATA_FILE.stat()
+        data.attrs["dataset_version"] = (
+            f"historical:{stat.st_mtime_ns}:{stat.st_size}"
+        )
+        default_dataset = data
+        default_dataset_metadata = {
+            "dataset_id": None,
+            "name": "Original historical sales_data.csv",
+            "is_uploaded": False,
+            "source_type": "historical",
+            "records": int(len(data)),
+            "stores": int(data["store_id"].nunique()),
+            "product_families": int(data["product_id"].nunique()),
+            "products": int(data["product_id"].nunique()),
+            "categories": int(data["category"].nunique()),
+            "date_start": data["date"].min().strftime("%Y-%m-%d"),
+            "date_end": data["date"].max().strftime("%Y-%m-%d"),
+            "target_column": "demand",
+            "inventory_available": True,
+            "inventory_issue": None,
+            "forecast_ready": int(data["date"].nunique()) >= 14,
+            "forecast_issue": None,
+            "columns": [str(column) for column in data.columns],
+        }
+        return dict(default_dataset_metadata)
+
+
 @app.on_event("startup")
 def startup_database_setup():
+    initialize_default_dataset()
     apply_migration()
+
+
+def get_default_dataset():
+    with dataset_lock:
+        if default_dataset is None:
+            initialize_default_dataset()
+        return default_dataset.copy()
+
+
+def get_default_dataset_metadata():
+    with dataset_lock:
+        if default_dataset_metadata is None:
+            initialize_default_dataset()
+        return dict(default_dataset_metadata)
 
 
 def _prune_uploaded_datasets():
@@ -85,13 +241,7 @@ def _uploaded_dataset_entry(dataset_id):
 
 def get_dataset_metadata(dataset_id):
     if not dataset_id:
-        return {
-            "dataset_id": None,
-            "name": "Historical dataset",
-            "is_uploaded": False,
-            "date_start": "2022-01-01",
-            "date_end": "2024-01-30",
-        }
+        return get_default_dataset_metadata()
 
     try:
         entry = _uploaded_dataset_entry(dataset_id)
@@ -123,72 +273,18 @@ def get_dataset_metadata(dataset_id):
 
 def load_data(dataset_id=None):
     if dataset_id:
-        with dataset_lock:
-            entry = uploaded_datasets.get(dataset_id)
-        if entry:
-            df = entry["data"].copy()
-        else:
+        try:
+            entry = _uploaded_dataset_entry(dataset_id)
+        except HTTPException as upload_error:
             df = load_dataset_frame(dataset_id)
             if df.empty:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Uploaded dataset not found or it has no sales records.",
-                )
+                raise upload_error
+        else:
+            df = entry["data"].copy()
         df.attrs["dataset_version"] = dataset_id
         return df
 
-    if not DATA_FILE.exists():
-        raise HTTPException(
-            status_code=404,
-            detail=f"Dataset not found: {DATA_FILE}"
-        )
-
-    df = pd.read_csv(DATA_FILE)
-
-    df.columns = (
-        df.columns.str.strip()
-        .str.lower()
-        .str.replace(r"[^a-z0-9]+", "_", regex=True)
-        .str.strip("_")
-    )
-
-    required = ["date", "store_id", "product_id"]
-    missing = [col for col in required if col not in df.columns]
-
-    if missing:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Missing dataset columns: {missing}"
-        )
-
-    df["date"] = pd.to_datetime(df["date"], errors="coerce")
-    df = df.dropna(subset=["date"]).copy()
-
-    for col in ["store_id", "product_id", "category", "region"]:
-        if col in df.columns:
-            df[col] = (
-                df[col].fillna("Unknown").astype(str).str.strip()
-            )
-
-    numeric_columns = [
-        "demand",
-        "units_sold",
-        "inventory_level",
-        "units_ordered",
-        "price",
-        "discount",
-    ]
-
-    for col in numeric_columns:
-        if col in df.columns:
-            df[col] = pd.to_numeric(
-                df[col], errors="coerce"
-            ).fillna(0)
-
-    stat = DATA_FILE.stat()
-    df.attrs["dataset_version"] = (
-        f"historical:{stat.st_mtime_ns}:{stat.st_size}"
-    )
+    df = get_default_dataset()
     return df
 
 
@@ -257,18 +353,41 @@ async def upload_dataset(file: UploadFile = File(...)):
             detail="Upload a .csv file.",
         )
 
-    content = await file.read(MAX_UPLOAD_BYTES + 1)
-    await file.close()
-    if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail="CSV exceeds the 20 MB upload limit.",
-        )
-    if not content:
-        raise HTTPException(status_code=400, detail="The CSV file is empty.")
-
+    staging_directory = tempfile.TemporaryDirectory(
+        prefix="supplyiq-csv-upload-"
+    )
+    staged_file = Path(staging_directory.name) / filename
+    retain_staging = False
     try:
-        raw = pd.read_csv(io.BytesIO(content), encoding="utf-8-sig")
+        file_size = await _stage_upload_file(
+            file,
+            staged_file,
+            0,
+            MAX_UPLOAD_BYTES,
+            filename,
+        )
+        if file_size > SYNCHRONOUS_UPLOAD_BYTES:
+            job = _enqueue_upload_job(
+                "csv",
+                staging_directory,
+                {"filename": filename, "path": staged_file},
+            )
+            retain_staging = True
+            return JSONResponse(status_code=202, content=job)
+        return _process_csv_upload(filename, staged_file)
+    finally:
+        if not retain_staging:
+            staging_directory.cleanup()
+
+
+def _process_csv_upload(filename, csv_path, job_id=None):
+    _update_upload_job(
+        job_id,
+        progress=10,
+        message="Reading and validating CSV columns.",
+    )
+    try:
+        raw = pd.read_csv(csv_path, encoding="utf-8-sig")
         raw = standardize_columns(raw)
     except (UnicodeDecodeError, pd.errors.ParserError, ValueError) as error:
         raise HTTPException(
@@ -276,10 +395,24 @@ async def upload_dataset(file: UploadFile = File(...)):
             detail=f"Unable to read or normalize the CSV: {error}",
         ) from error
 
+    _update_upload_job(
+        job_id,
+        progress=25,
+        message="Validating row count and required fields.",
+    )
     if len(raw) > MAX_UPLOAD_ROWS:
         raise HTTPException(
             status_code=413,
             detail="CSV exceeds the 250,000 row limit.",
+        )
+
+    if {"store_nbr", "family", "sales"}.issubset(raw.columns):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "This is a Kaggle Store Sales train.csv. Upload it with "
+                "stores.csv and transactions.csv using the Kaggle CSV set."
+            ),
         )
 
     required = ["date", "store_id", "product_id"]
@@ -308,6 +441,11 @@ async def upload_dataset(file: UploadFile = File(...)):
             ),
         )
 
+    _update_upload_job(
+        job_id,
+        progress=40,
+        message="Validating dates, identifiers, and demand values.",
+    )
     data = raw.copy()
     parsed_dates = pd.to_datetime(data["date"], errors="coerce")
     invalid_dates = int(parsed_dates.isna().sum())
@@ -392,6 +530,11 @@ async def upload_dataset(file: UploadFile = File(...)):
     if data.empty:
         raise HTTPException(status_code=422, detail="CSV contains no usable records.")
 
+    _update_upload_job(
+        job_id,
+        progress=65,
+        message="Preparing the validated dataset for analysis.",
+    )
     try:
         prepared = prepare_dataset(data)
     except ValueError as error:
@@ -406,6 +549,11 @@ async def upload_dataset(file: UploadFile = File(...)):
             detail="CSV contains no records after preprocessing.",
         )
 
+    _update_upload_job(
+        job_id,
+        progress=85,
+        message="Registering the processed dataset.",
+    )
     unique_days = int(prepared["date"].nunique())
     forecast_ready = unique_days >= 14
     forecast_issue = (
@@ -447,6 +595,210 @@ async def upload_dataset(file: UploadFile = File(...)):
         }
 
     return metadata
+
+
+async def _stage_upload_file(
+    upload,
+    destination,
+    total_before,
+    size_limit,
+    display_name,
+):
+    size = 0
+    try:
+        with destination.open("wb") as output:
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if total_before + size > size_limit:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"{display_name} exceeds the configured "
+                            f"{size_limit // MIB} MB upload limit."
+                        ),
+                    )
+                output.write(chunk)
+    finally:
+        await upload.close()
+    if size == 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{display_name} is empty.",
+        )
+    return size
+
+
+def _prune_upload_jobs_locked():
+    cutoff = time.monotonic() - UPLOAD_JOB_TTL_SECONDS
+    expired = [
+        job_id
+        for job_id, job in upload_jobs.items()
+        if job["status"] in {"completed", "failed"}
+        and job["updated_at"] < cutoff
+    ]
+    for job_id in expired:
+        del upload_jobs[job_id]
+
+
+def _update_upload_job(job_id, **changes):
+    if job_id is None:
+        return
+    with upload_jobs_lock:
+        job = upload_jobs.get(job_id)
+        if job is None:
+            return
+        job.update(changes)
+        job["updated_at"] = time.monotonic()
+
+
+def _process_kaggle_upload(named_files, job_id=None):
+    _update_upload_job(
+        job_id,
+        progress=10,
+        message="Checking required Kaggle files and columns.",
+    )
+    try:
+        frames = validate_kaggle_files(named_files)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+    _update_upload_job(
+        job_id,
+        progress=30,
+        message="Joining train, store, transaction, and optional event data.",
+    )
+    try:
+        processed, summary = process_kaggle_frames(frames)
+    except (ValueError, pd.errors.ParserError) as error:
+        raise HTTPException(422, str(error)) from error
+
+    _update_upload_job(
+        job_id,
+        progress=80,
+        message="Preparing the processed Kaggle dataset.",
+    )
+    return register_processed_kaggle(
+        "kaggle_store_sales_2013_2017",
+        "Kaggle Store Sales 2013-2017",
+        processed,
+        summary,
+        "kaggle",
+    )
+
+
+def _run_upload_job(job_id, upload_type, staging_directory, payload):
+    _update_upload_job(
+        job_id,
+        status="processing",
+        progress=5,
+        message="Upload received; processing in the background.",
+    )
+    try:
+        if upload_type == "csv":
+            dataset = _process_csv_upload(
+                payload["filename"], payload["path"], job_id
+            )
+        else:
+            dataset = _process_kaggle_upload(payload["files"], job_id)
+        _update_upload_job(
+            job_id,
+            status="completed",
+            progress=100,
+            message="Dataset processing completed.",
+            dataset=dataset,
+        )
+    except HTTPException as error:
+        _update_upload_job(
+            job_id,
+            status="failed",
+            progress=100,
+            message="Dataset processing failed.",
+            error=str(error.detail),
+        )
+    except Exception as error:
+        logger.exception("Background dataset processing failed for job %s", job_id)
+        _update_upload_job(
+            job_id,
+            status="failed",
+            progress=100,
+            message="Dataset processing failed.",
+            error=f"{type(error).__name__}: {error}",
+        )
+    finally:
+        staging_directory.cleanup()
+
+
+def _enqueue_upload_job(upload_type, staging_directory, payload):
+    with upload_jobs_lock:
+        _prune_upload_jobs_locked()
+        active = sum(
+            job["status"] in {"queued", "processing"}
+            for job in upload_jobs.values()
+        )
+        if active >= MAX_ACTIVE_UPLOAD_JOBS:
+            staging_directory.cleanup()
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "The upload processing queue is full. Wait for an "
+                    "existing upload to finish and try again."
+                ),
+            )
+
+        job_id = uuid.uuid4().hex
+        upload_jobs[job_id] = {
+            "job_id": job_id,
+            "status": "queued",
+            "progress": 0,
+            "message": "Upload received; waiting for processing.",
+            "dataset": None,
+            "error": None,
+            "updated_at": time.monotonic(),
+        }
+
+    try:
+        upload_executor.submit(
+            _run_upload_job,
+            job_id,
+            upload_type,
+            staging_directory,
+            payload,
+        )
+    except RuntimeError as error:
+        with upload_jobs_lock:
+            upload_jobs.pop(job_id, None)
+        staging_directory.cleanup()
+        raise HTTPException(
+            status_code=503,
+            detail="The background upload processor is unavailable.",
+        ) from error
+
+    with upload_jobs_lock:
+        return {
+            key: value
+            for key, value in upload_jobs[job_id].items()
+            if key != "updated_at"
+        }
+
+
+@app.get("/api/datasets/upload-jobs/{job_id}")
+def upload_job_status(job_id: str):
+    with upload_jobs_lock:
+        _prune_upload_jobs_locked()
+        job = upload_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Upload job not found or its status has expired.",
+            )
+        return {
+            key: value
+            for key, value in job.items()
+            if key != "updated_at"
+        }
 
 
 def register_processed_kaggle(dataset_id, name, processed, summary, source_type):
@@ -510,35 +862,53 @@ def register_processed_kaggle(dataset_id, name, processed, summary, source_type)
 
 @app.post("/api/datasets/kaggle-upload", status_code=201)
 async def upload_kaggle_dataset(files: List[UploadFile] = File(...)):
+    staging_directory = tempfile.TemporaryDirectory(
+        prefix="supplyiq-kaggle-upload-"
+    )
     named_files = {}
     total_bytes = 0
-    for upload in files:
-        filename = (upload.filename or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
-        if Path(filename).suffix.lower() != ".csv":
-            raise HTTPException(415, f"{filename or 'File'} is not a CSV file.")
-        content = await upload.read(500 * 1024 * 1024 + 1)
-        await upload.close()
-        total_bytes += len(content)
-        if len(content) > 500 * 1024 * 1024:
-            raise HTTPException(413, f"{filename} exceeds the 500 MB limit.")
-        named_files[filename] = io.BytesIO(content)
-    if total_bytes > 500 * 1024 * 1024:
-        raise HTTPException(413, "The combined Kaggle upload exceeds 500 MB.")
-
+    retain_staging = False
     try:
-        frames = validate_kaggle_files(named_files)
-        processed, summary = process_kaggle_frames(frames)
-    except ValueError as error:
-        raise HTTPException(422, str(error)) from error
+        for upload in files:
+            filename = (
+                (upload.filename or "")
+                .replace("\\", "/")
+                .rsplit("/", 1)[-1]
+                .lower()
+            )
+            if Path(filename).suffix.lower() != ".csv":
+                raise HTTPException(
+                    415, f"{filename or 'File'} is not a CSV file."
+                )
+            if filename in named_files:
+                raise HTTPException(
+                    422,
+                    f"More than one uploaded file is named {filename}.",
+                )
+            staged_file = Path(staging_directory.name) / filename
+            file_bytes = await _stage_upload_file(
+                upload,
+                staged_file,
+                total_bytes,
+                MAX_KAGGLE_UPLOAD_BYTES,
+                "The Kaggle CSV set",
+            )
+            total_bytes += file_bytes
+            named_files[filename] = staged_file
 
-    dataset_id = "kaggle_store_sales_2013_2017"
-    return register_processed_kaggle(
-        dataset_id,
-        "Kaggle Store Sales 2013-2017",
-        processed,
-        summary,
-        "kaggle",
-    )
+        if total_bytes > SYNCHRONOUS_UPLOAD_BYTES:
+            job = _enqueue_upload_job(
+                "kaggle",
+                staging_directory,
+                {"files": named_files},
+            )
+            retain_staging = True
+            return JSONResponse(status_code=202, content=job)
+
+        return _process_kaggle_upload(named_files)
+    finally:
+        if not retain_staging:
+            staging_directory.cleanup()
 
 
 @app.post("/api/datasets/load-kaggle-local", status_code=201)
@@ -568,6 +938,9 @@ def load_local_kaggle_dataset():
 @app.get("/api/datasets")
 def dataset_history():
     database_rows = list_datasets()
+    with dataset_lock:
+        _prune_uploaded_datasets()
+        memory_entries = list(uploaded_datasets.items())
     memory_rows = [
         {
             "id": key,
@@ -579,13 +952,18 @@ def dataset_history():
             "product_family_count": entry.get("product_families"),
             "date_start": entry["date_start"],
             "date_end": entry["date_end"],
-            "metadata": entry,
+            "metadata": {
+                key: value
+                for key, value in entry.items()
+                if key not in {"data", "expires_at"}
+            },
         }
-        for key, entry in uploaded_datasets.items()
+        for key, entry in memory_entries
     ]
-    if database_rows:
-        return database_rows
-    return memory_rows
+    memory_ids = {row["id"] for row in memory_rows}
+    return memory_rows + [
+        row for row in database_rows if row["id"] not in memory_ids
+    ]
 
 
 @app.get("/api/datasets/{dataset_id}/records")
@@ -655,6 +1033,11 @@ def download_report(dataset_id: str, format: str):
     return FileResponse(matches[0], media_type=media_type, filename=matches[0].name)
 
 
+@app.get("/api/datasets/default")
+def default_dataset_details():
+    return get_default_dataset_metadata()
+
+
 @app.get("/api/datasets/{dataset_id}")
 def uploaded_dataset_metadata(dataset_id: str):
     return get_dataset_metadata(dataset_id)
@@ -683,7 +1066,7 @@ def records_by_group(df, group_column, value_column, output_name):
 def home():
     return {
         "message": "Supply Chain API is running",
-        "dataset": DATA_FILE.exists(),
+        "dataset": get_default_dataset_metadata(),
     }
 
 
@@ -691,7 +1074,14 @@ def home():
 def health():
     return {
         "status": "healthy",
-        "dataset_available": DATA_FILE.exists(),
+        "dataset_available": True,
+        "default_dataset": get_default_dataset_metadata(),
+        "upload_limits": {
+            "csv_bytes": MAX_UPLOAD_BYTES,
+            "kaggle_total_bytes": MAX_KAGGLE_UPLOAD_BYTES,
+            "max_rows": MAX_UPLOAD_ROWS,
+            "asynchronous_threshold_bytes": SYNCHRONOUS_UPLOAD_BYTES,
+        },
     }
 
 

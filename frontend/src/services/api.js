@@ -3,8 +3,10 @@ import axios from "axios";
 
 const api = axios.create({
   baseURL: "http://localhost:8000",
-  timeout: 30000,
+  timeout: 120000,
 });
+
+const UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
 
 export const filterParams = (filters = {}, datasetId = null) => {
   const queryValue = (selection) => {
@@ -69,17 +71,28 @@ export const getFilters = (datasetId) =>
 export const getDataset = (datasetId) =>
   api.get(`/api/datasets/${encodeURIComponent(datasetId)}`);
 
-export const uploadDataset = (file) => {
+export const getDefaultDataset = () => api.get("/api/datasets/default");
+
+export const uploadDataset = (file, onUploadProgress) => {
   const form = new FormData();
   form.append("file", file);
-  return api.post("/api/datasets/upload", form);
+  return api.post("/api/datasets/upload", form, {
+    timeout: UPLOAD_TIMEOUT_MS,
+    onUploadProgress,
+  });
 };
 
-export const uploadKaggleDataset = (files) => {
+export const uploadKaggleDataset = (files, onUploadProgress) => {
   const form = new FormData();
   files.forEach((file) => form.append("files", file));
-  return api.post("/api/datasets/kaggle-upload", form);
+  return api.post("/api/datasets/kaggle-upload", form, {
+    timeout: UPLOAD_TIMEOUT_MS,
+    onUploadProgress,
+  });
 };
+
+export const getUploadJob = (jobId) =>
+  api.get(`/api/datasets/upload-jobs/${encodeURIComponent(jobId)}`);
 
 export const loadLocalKaggleDataset = () =>
   api.post("/api/datasets/load-kaggle-local");

@@ -1,5 +1,5 @@
 import heroImage from "./assets/hero.png";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   ResponsiveContainer,
   AreaChart, Area,
@@ -18,6 +18,7 @@ import {
   getAnalytics,
   getFilters,
   getDataset,
+  getDefaultDataset,
 } from "./services/api";
 
 import "./index.css";
@@ -743,6 +744,7 @@ export default function App() {
     }
   });
   const [datasetMeta, setDatasetMeta] = useState(null);
+  const [datasetReady, setDatasetReady] = useState(false);
   const [datasetError, setDatasetError] = useState("");
 
   const [options, setOptions] = useState({
@@ -762,14 +764,59 @@ export default function App() {
   const [analytics, setAnalytics] = useState({});
 
   const [loading, setLoading] = useState(true);
-  const [dashboardLoaded, setDashboardLoaded] = useState(false);
   const [error, setError] = useState("");
   const [filterError, setFilterError] = useState("");
+
+  const fallbackToDefault = useCallback((reason) => {
+    let message = reason ||
+      "The uploaded dataset session has expired; using the original historical dataset.";
+    setDatasetId(null);
+    setDatasetMeta(null);
+    setDatasetReady(false);
+    setLoading(true);
+    setFilterError("");
+    setOptions({
+      product: [],
+      category: [],
+      store: [],
+      region: [],
+    });
+    setDraft(INITIAL_FILTERS);
+    setApplied(INITIAL_FILTERS);
+    try {
+      window.sessionStorage.removeItem("supplyiq.datasetId");
+    } catch {
+      message += " The expired selection could not be cleared from this browser.";
+    }
+    setDatasetError(message);
+  }, []);
 
   useEffect(() => {
     let active = true;
 
     if (!datasetId) {
+      getDefaultDataset()
+        .then(({ data }) => {
+          if (!active) return;
+          if (
+            !data ||
+            data.is_uploaded !== false ||
+            !Number.isFinite(data.records) ||
+            data.records <= 0
+          ) {
+            throw new Error("The backend did not confirm a valid default dataset.");
+          }
+          setDatasetMeta(data);
+          setDatasetReady(true);
+        })
+        .catch((err) => {
+          if (!active) return;
+          setDatasetError(
+            err.response?.data?.detail ||
+            err.message ||
+            "Unable to initialize the default historical dataset."
+          );
+        });
       return () => {
         active = false;
       };
@@ -777,29 +824,28 @@ export default function App() {
 
     getDataset(datasetId)
       .then(({ data }) => {
+        if (
+          !data ||
+          data.dataset_id !== datasetId ||
+          !Number.isFinite(data.records) ||
+          data.records <= 0
+        ) {
+          throw new Error("The backend did not confirm the selected dataset.");
+        }
         if (active) {
           setDatasetMeta(data);
           setDatasetError("");
+          setDatasetReady(true);
         }
       })
       .catch((err) => {
         if (!active) return;
         if (err.response?.status === 404) {
-          setDatasetId(null);
-          try {
-            window.sessionStorage.removeItem("supplyiq.datasetId");
-          } catch {
-            setDatasetError(
-              "The uploaded dataset session has expired; using the historical dataset."
-            );
-          }
-          setDatasetError(
-            "The uploaded dataset session has expired; using the historical dataset."
-          );
-          setDatasetMeta(null);
+          fallbackToDefault();
         } else {
           setDatasetError(
             err.response?.data?.detail ||
+            err.message ||
             "Unable to load the selected dataset."
           );
         }
@@ -808,14 +854,28 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [datasetId]);
+  }, [datasetId, fallbackToDefault]);
 
   useEffect(() => {
     let active = true;
 
+    if (!datasetReady) {
+      return () => {
+        active = false;
+      };
+    }
+
     getFilters(datasetId)
       .then(({ data }) => {
         if (!active) return;
+        if (
+          !Array.isArray(data?.products) ||
+          !Array.isArray(data?.categories) ||
+          !Array.isArray(data?.stores) ||
+          !Array.isArray(data?.regions)
+        ) {
+          throw new Error("The backend returned invalid dataset filter options.");
+        }
 
         setFilterError("");
         setOptions({
@@ -837,10 +897,16 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [datasetId]);
+  }, [datasetId, datasetReady]);
 
   useEffect(() => {
     let active = true;
+
+    if (!datasetReady) {
+      return () => {
+        active = false;
+      };
+    }
 
     async function loadDashboard() {
       setLoading(true);
@@ -900,29 +966,16 @@ export default function App() {
         });
 
         if (uploadedDatasetExpired) {
-          setDatasetId(null);
-          setDatasetMeta(null);
-          setDatasetError(
-            "The uploaded dataset session has expired; using the historical dataset."
-          );
-          try {
-            window.sessionStorage.removeItem("supplyiq.datasetId");
-          } catch {
-            setDatasetError(
-              "The uploaded dataset session expired, and its selection could not be cleared from this browser session."
-            );
-          }
+          fallbackToDefault();
         }
 
         setError(failures.join(" "));
-        setDashboardLoaded(true);
       } catch (err) {
         if (active) {
           setError(
             err.response?.data?.detail ||
             "Unable to load dashboard data. Check that the backend is running."
           );
-          setDashboardLoaded(true);
         }
       } finally {
         if (active) setLoading(false);
@@ -934,7 +987,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [applied, datasetId]);
+  }, [applied, datasetId, datasetReady, fallbackToDefault]);
 
   const applyFilters = () => {
     setApplied({ ...draft });
@@ -949,6 +1002,15 @@ export default function App() {
     const selectedId = nextId || null;
     setDatasetId(selectedId);
     setDatasetMeta(metadata);
+    setDatasetReady(false);
+    setLoading(true);
+    setFilterError("");
+    setOptions({
+      product: [],
+      category: [],
+      store: [],
+      region: [],
+    });
     setDraft(INITIAL_FILTERS);
     setApplied(INITIAL_FILTERS);
     setDatasetError("");
@@ -996,8 +1058,10 @@ export default function App() {
       filters={applied}
       datasetId={datasetId}
       datasetMeta={datasetMeta}
+      datasetReady={datasetReady}
       onDatasetChange={changeDataset}
       onDatasetUploaded={changeDataset}
+      onDatasetExpired={fallbackToDefault}
     />
   );
 }
@@ -1059,8 +1123,12 @@ export default function App() {
             </div>
           )}
 
-          {loading && !dashboardLoaded ? (
+          {loading ? (
             <div className="siq-loading">Loading dashboard data...</div>
+          ) : error || filterError ? (
+            <div className="siq-error">
+              Dashboard data is unavailable until the request errors are resolved.
+            </div>
           ) : (
             <div className="siq-results">{content}</div>
           )}
@@ -1073,7 +1141,6 @@ export default function App() {
         --copper:#C47D48;
         --ivory:#F8F6F1;
 
-.siq-app {
   height: 100vh;
   min-height: 100vh;
   display: flex;
@@ -1243,4 +1310,8 @@ export default function App() {
   .siq-filter-grid {grid-template-columns:1fr}
   .siq-metrics {grid-template-columns:1fr 1fr}
   .siq-metric-card strong {font-size:19px}
+}
+      `}</style>
+    </div>
+  );
 }

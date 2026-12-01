@@ -15,13 +15,18 @@ import {
 
 import api, {
   filterParams,
+  getHealth,
   getAIReport,
+  getUploadJob,
   uploadDataset,
   uploadKaggleDataset,
   loadLocalKaggleDataset,
   getDatasetHistory,
   getAIRunHistory,
 } from "../services/api";
+
+const MIB = 1024 * 1024;
+const UPLOAD_JOB_POLL_INTERVAL_MS = 1000;
 
 const COLORS = {
   navy: "#172B3A",
@@ -71,6 +76,86 @@ const requestError = (reason) => {
   const detail = reason?.response?.data?.detail;
   if (typeof detail === "string" && detail.trim()) return detail;
   return reason?.message || "The service could not return data.";
+};
+
+const requireObject = (value, label) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} returned an invalid response.`);
+  }
+  return value;
+};
+
+const requireArray = (value, key, label) => {
+  const payload = requireObject(value, label);
+  if (!Array.isArray(payload[key])) {
+    throw new Error(`${label} response is missing its ${key} results.`);
+  }
+  return payload;
+};
+
+const validateForecast = (value) => {
+  const payload = requireArray(value, "forecast", "Forecast");
+  if (
+    !payload.forecast.length ||
+    typeof payload.selected_model !== "string" ||
+    !payload.validation_metrics?.[payload.selected_model]
+  ) {
+    throw new Error("Forecast response did not contain usable predictions and model metrics.");
+  }
+  return payload;
+};
+
+const validateModelPerformance = (value) => {
+  const payload = requireObject(value, "Model performance");
+  if (
+    typeof payload.selected_model !== "string" ||
+    !payload.validation_metrics?.[payload.selected_model] ||
+    !payload.selected_metrics
+  ) {
+    throw new Error("Model performance response did not contain validation metrics.");
+  }
+  return payload;
+};
+
+const validateCountedRows = (value, key, label) => {
+  const payload = requireArray(value, key, label);
+  if (!Number.isInteger(payload.count) || payload.count !== payload[key].length) {
+    throw new Error(`${label} response count did not match its returned rows.`);
+  }
+  return payload;
+};
+
+const validateInsights = (value) => {
+  const payload = requireArray(value, "insights", "Business insights");
+  if (typeof payload.summary !== "string") {
+    throw new Error("Business insights response is missing its summary.");
+  }
+  return payload;
+};
+
+const validateWeeklyReport = (value) => {
+  const payload = requireObject(value, "Weekly report");
+  if (
+    !Array.isArray(payload.period?.actual_demand_daily) ||
+    typeof payload.forecast?.available !== "boolean" ||
+    !Array.isArray(payload.forecast?.predictions)
+  ) {
+    throw new Error("Weekly report response is missing demand or forecast data.");
+  }
+  return payload;
+};
+
+const validateMonthlyReport = (value) => {
+  const payload = requireObject(value, "Monthly report");
+  if (
+    !Array.isArray(payload.monthly_summary) ||
+    !payload.latest_actual_month ||
+    typeof payload.forecast_30_days?.available !== "boolean" ||
+    !Array.isArray(payload.forecast_30_days?.predictions)
+  ) {
+    throw new Error("Monthly report response is missing historical or forecast data.");
+  }
+  return payload;
 };
 
 function MetricCard({ label, value, subtitle, accent }) {
@@ -150,17 +235,16 @@ function ReportTable({ rows, label, valueLabel = "Demand" }) {
       )}
     </div>
   );
-
-    </div>
-  );
 }
 
 export default function AIIntelligence({
   filters = {},
   datasetId = null,
   datasetMeta = null,
+  datasetReady = false,
   onDatasetChange = () => {},
   onDatasetUploaded = () => {},
+  onDatasetExpired = () => {},
 }) {
   const [horizon, setHorizon] = useState(7);
   const [loading, setLoading] = useState(true);
@@ -169,6 +253,9 @@ export default function AIIntelligence({
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [uploadNotice, setUploadNotice] = useState("");
+  const [uploadLimits, setUploadLimits] = useState(null);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadStage, setUploadStage] = useState("");
   const [selectedFiles, setSelectedFiles] = useState([]);
   const [datasetHistory, setDatasetHistory] = useState([]);
   const [aiRunHistory, setAIRunHistory] = useState([]);
@@ -180,11 +267,35 @@ export default function AIIntelligence({
   const [insights, setInsights] = useState(null);
   const [weeklyReport, setWeeklyReport] = useState(null);
   const [monthlyReport, setMonthlyReport] = useState(null);
+  const [reportsLoading, setReportsLoading] = useState(true);
 
   const params = useMemo(
     () => filterParams(filters, datasetId),
     [filters, datasetId]
   );
+
+  useEffect(() => {
+    let cancelled = false;
+    getHealth()
+      .then(({ data }) => {
+        const limits = data?.upload_limits;
+        if (
+          !Number.isFinite(limits?.csv_bytes) ||
+          !Number.isFinite(limits?.kaggle_total_bytes)
+        ) {
+          throw new Error("The API did not provide valid upload limits.");
+        }
+        if (!cancelled) setUploadLimits(limits);
+      })
+      .catch((reason) => {
+        if (!cancelled) {
+          setUploadError(`Unable to load upload limits: ${requestError(reason)}`);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     getDatasetHistory()
@@ -202,6 +313,31 @@ export default function AIIntelligence({
       .catch(() => setAIRunHistory([]));
   }, [datasetId, uploadNotice]);
 
+  const completeUpload = async (response) => {
+    if (!response?.job_id) return response;
+
+    let job = response;
+    while (job.status === "queued" || job.status === "processing") {
+      setUploadStage(job.message || "Processing uploaded dataset.");
+      setUploadProgress(job.progress || 0);
+      await new Promise((resolve) =>
+        window.setTimeout(resolve, UPLOAD_JOB_POLL_INTERVAL_MS)
+      );
+      const { data } = await getUploadJob(job.job_id);
+      job = data;
+    }
+
+    if (job.status === "failed") {
+      throw new Error(job.error || job.message || "Dataset processing failed.");
+    }
+    if (job.status !== "completed" || !job.dataset) {
+      throw new Error("The upload job returned an invalid completion status.");
+    }
+    setUploadProgress(100);
+    setUploadStage("Dataset processing completed.");
+    return job.dataset;
+  };
+
   const handleUpload = async (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -213,15 +349,32 @@ export default function AIIntelligence({
       event.target.value = "";
       return;
     }
-    if (file.size > 20 * 1024 * 1024) {
-      setUploadError("The CSV exceeds the 20 MB upload limit.");
+    if (!uploadLimits) {
+      setUploadError("Upload limits are unavailable; the CSV was not uploaded.");
+      event.target.value = "";
+      return;
+    }
+    if (file.size > uploadLimits.csv_bytes) {
+      setUploadError(
+        `The CSV exceeds the configured ${Math.floor(uploadLimits.csv_bytes / MIB)} MB upload limit.`
+      );
       event.target.value = "";
       return;
     }
 
     setUploading(true);
+    setUploadProgress(0);
+    setUploadStage(`Uploading ${file.name}...`);
     try {
-      const { data } = await uploadDataset(file);
+      const { data: response } = await uploadDataset(file, (event) => {
+        if (event.total) {
+          setUploadProgress(Math.round((event.loaded / event.total) * 100));
+        }
+      });
+      setUploadStage(response.job_id
+        ? response.message
+        : "Validating and preparing the uploaded CSV.");
+      const data = await completeUpload(response);
       onDatasetUploaded(data.dataset_id, data);
       setUploadNotice(
         `${data.name} validated and loaded. ${
@@ -234,6 +387,7 @@ export default function AIIntelligence({
       setUploadError(requestError(reason));
     } finally {
       setUploading(false);
+      setUploadStage("");
       event.target.value = "";
     }
   };
@@ -243,9 +397,16 @@ export default function AIIntelligence({
       file.name.toLowerCase().endsWith(".csv")
     );
     setSelectedFiles(csvFiles);
-    setUploadError(csvFiles.length === Array.from(files || []).length
-      ? ""
-      : "Only CSV files can be selected.");
+    if (csvFiles.length !== Array.from(files || []).length) {
+      setUploadError("Only CSV files can be selected.");
+      return;
+    }
+    const totalBytes = csvFiles.reduce((sum, file) => sum + file.size, 0);
+    setUploadError(
+      uploadLimits && totalBytes > uploadLimits.kaggle_total_bytes
+        ? `The Kaggle CSV set exceeds the configured ${Math.floor(uploadLimits.kaggle_total_bytes / MIB)} MB combined upload limit.`
+        : ""
+    );
   };
 
   const handleMultiUpload = async () => {
@@ -253,11 +414,35 @@ export default function AIIntelligence({
       setUploadError("Select train.csv, stores.csv, and transactions.csv.");
       return;
     }
+    if (!uploadLimits) {
+      setUploadError("Upload limits are unavailable; the files were not uploaded.");
+      return;
+    }
+    const totalBytes = selectedFiles.reduce((sum, file) => sum + file.size, 0);
+    if (totalBytes > uploadLimits.kaggle_total_bytes) {
+      setUploadError(
+        `The Kaggle CSV set exceeds the configured ${Math.floor(uploadLimits.kaggle_total_bytes / MIB)} MB combined upload limit.`
+      );
+      return;
+    }
     setUploading(true);
+    setUploadProgress(0);
+    setUploadStage("Uploading Kaggle CSV files...");
     setUploadError("");
     setUploadNotice("");
     try {
-      const { data } = await uploadKaggleDataset(selectedFiles);
+      const { data: response } = await uploadKaggleDataset(
+        selectedFiles,
+        (event) => {
+          if (event.total) {
+            setUploadProgress(Math.round((event.loaded / event.total) * 100));
+          }
+        }
+      );
+      setUploadStage(response.job_id
+        ? response.message
+        : "Validating and processing Kaggle CSV files.");
+      const data = await completeUpload(response);
       onDatasetUploaded(data.dataset_id, data);
       setUploadNotice(
         `${data.name} processed: ${number(data.records)} sales records, ` +
@@ -267,11 +452,14 @@ export default function AIIntelligence({
       setUploadError(requestError(reason));
     } finally {
       setUploading(false);
+      setUploadStage("");
     }
   };
 
   const handleLoadLocalKaggle = async () => {
     setUploading(true);
+    setUploadProgress(0);
+    setUploadStage("Processing local Kaggle files...");
     setUploadError("");
     setUploadNotice("");
     try {
@@ -284,6 +472,7 @@ export default function AIIntelligence({
       setUploadError(requestError(reason));
     } finally {
       setUploading(false);
+      setUploadStage("");
     }
   };
 
@@ -303,23 +492,58 @@ export default function AIIntelligence({
   useEffect(() => {
     let cancelled = false;
 
+    if (!datasetReady) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
     async function loadAIData() {
       setLoading(true);
+      setReportsLoading(true);
       setError("");
       setServiceErrors({});
+      setWeeklyReport(null);
+      setMonthlyReport(null);
 
+      const reportRequestsPromise = Promise.allSettled([
+        getAIReport("weekly", filters, datasetId)
+          .then(({ data }) => ({ data: validateWeeklyReport(data) })),
+        getAIReport("monthly", filters, datasetId)
+          .then(({ data }) => ({ data: validateMonthlyReport(data) })),
+      ]);
       const requests = await Promise.allSettled([
         api.get("/api/ai/forecast", {
           params: { ...params, horizon },
-        }),
-        api.get("/api/ai/model-performance", { params }),
-        api.get("/api/ai/inventory-risk", { params }),
-        api.get("/api/ai/replenishment", { params }),
-        api.get("/api/ai/anomalies", { params }),
-        api.get("/api/ai/insights", { params }),
+        }).then(({ data }) => ({ data: validateForecast(data) })),
+        api.get("/api/ai/model-performance", { params })
+          .then(({ data }) => ({ data: validateModelPerformance(data) })),
+        api.get("/api/ai/inventory-risk", { params })
+          .then(({ data }) => ({ data: validateCountedRows(data, "results", "Inventory risk") })),
+        api.get("/api/ai/replenishment", { params })
+          .then(({ data }) => ({ data: validateCountedRows(data, "recommendations", "Replenishment") })),
+        api.get("/api/ai/anomalies", { params })
+          .then(({ data }) => ({ data: validateCountedRows(data, "anomalies", "Anomaly detection") })),
+        api.get("/api/ai/insights", { params })
+          .then(({ data }) => ({ data: validateInsights(data) })),
       ]);
 
       if (cancelled) return;
+
+      const reportRequests = await reportRequestsPromise;
+      if (cancelled) return;
+      const allRequests = [...requests, ...reportRequests];
+      const expiredDataset = allRequests.some(
+        (request) =>
+          request.status === "rejected" &&
+          request.reason?.response?.status === 404 &&
+          String(request.reason?.response?.data?.detail || "")
+            .includes("Uploaded dataset not found")
+      );
+      if (expiredDataset && datasetId) {
+        onDatasetExpired();
+        return;
+      }
 
       const [
         forecastResult,
@@ -389,12 +613,6 @@ export default function AIIntelligence({
         setInsights(null);
       }
 
-      const reportRequests = await Promise.allSettled([
-        getAIReport("weekly", filters, datasetId),
-        getAIReport("monthly", filters, datasetId),
-      ]);
-      if (cancelled) return;
-
       const [weeklyReportResult, monthlyReportResult] = reportRequests;
       if (weeklyReportResult.status === "fulfilled") {
         setWeeklyReport(weeklyReportResult.value.data);
@@ -413,6 +631,7 @@ export default function AIIntelligence({
         }
       });
       setServiceErrors(failures);
+      setReportsLoading(false);
 
       const failedCount =
         requests.filter((result) => result.status === "rejected").length +
@@ -433,36 +652,41 @@ export default function AIIntelligence({
       setLoading(false);
     }
 
-    loadAIData();
+    loadAIData().catch((reason) => {
+      if (cancelled) return;
+      setError(`Unable to process AI data: ${requestError(reason)}`);
+      setReportsLoading(false);
+      setLoading(false);
+    });
 
     return () => {
       cancelled = true;
     };
-  }, [params, horizon, filters, datasetId]);
+  }, [params, horizon, filters, datasetId, datasetReady, onDatasetExpired]);
 
   const forecastRows = useMemo(() => {
     const rows = getRows(forecast, ["forecast", "forecasts", "predictions"]);
 
-    return rows.map((item, index) => ({
-      date: String(
-        getValue(item, ["date", "ds", "forecast_date"], `Day ${index + 1}`)
-      ).slice(0, 10),
-      predicted: Number(
-        getValue(item, [
-          "predicted_demand",
-          "prediction",
-          "forecast",
-          "yhat",
-          "demand",
-        ])
-      ),
-      lower: Number(
-        getValue(item, ["lower_bound", "lower", "yhat_lower"], 0)
-      ),
-      upper: Number(
-        getValue(item, ["upper_bound", "upper", "yhat_upper"], 0)
-      ),
-    }));
+    return rows.map((item, index) => {
+      const lower = getValue(item, ["lower_bound", "lower", "yhat_lower"], null);
+      const upper = getValue(item, ["upper_bound", "upper", "yhat_upper"], null);
+      return {
+        date: String(
+          getValue(item, ["date", "ds", "forecast_date"], `Day ${index + 1}`)
+        ).slice(0, 10),
+        predicted: Number(
+          getValue(item, [
+            "predicted_demand",
+            "prediction",
+            "forecast",
+            "yhat",
+            "demand",
+          ])
+        ),
+        lower: lower === null ? null : Number(lower),
+        upper: upper === null ? null : Number(upper),
+      };
+    });
   }, [forecast]);
 
   const selectedModel =
@@ -489,6 +713,8 @@ export default function AIIntelligence({
         date: item.date,
         actual: null,
         predicted: item.predicted,
+        lower: item.lower,
+        upper: item.upper,
       })),
     ];
   }, [forecast, forecastRows]);
@@ -566,7 +792,7 @@ export default function AIIntelligence({
           <div style={styles.datasetTag}>
             {datasetMeta
               ? `${datasetMeta.name} · ${number(datasetMeta.records)} records · ${datasetMeta.date_start} to ${datasetMeta.date_end}`
-              : "Historical Dataset · 2022–2024"}
+              : "Initializing historical dataset..."}
           </div>
         </div>
 
@@ -614,12 +840,16 @@ export default function AIIntelligence({
             </select>
           </label>
           <label style={styles.controlField}>
-            <span style={styles.smallLabel}>Upload new CSV (max 20 MB)</span>
+            <span style={styles.smallLabel}>
+              Upload new CSV
+              {uploadLimits &&
+                ` (max ${Math.floor(uploadLimits.csv_bytes / MIB)} MB)`}
+            </span>
             <input
               type="file"
               accept=".csv,text/csv"
               onChange={handleUpload}
-              disabled={uploading}
+              disabled={uploading || !uploadLimits}
               style={styles.fileInput}
             />
           </label>
@@ -631,19 +861,23 @@ export default function AIIntelligence({
               handleKaggleFiles(event.dataTransfer.files);
             }}
           >
-            <span style={styles.smallLabel}>Upload Kaggle CSV set</span>
+            <span style={styles.smallLabel}>
+              Upload Kaggle CSV set
+              {uploadLimits &&
+                ` (combined max ${Math.floor(uploadLimits.kaggle_total_bytes / MIB)} MB)`}
+            </span>
             <input
               type="file"
               accept=".csv,text/csv"
               multiple
               onChange={(event) => handleKaggleFiles(event.target.files)}
-              disabled={uploading}
+              disabled={uploading || !uploadLimits}
               style={styles.fileInput}
             />
             <button
               type="button"
               onClick={handleMultiUpload}
-              disabled={uploading || selectedFiles.length === 0}
+              disabled={uploading || !uploadLimits || selectedFiles.length === 0}
               style={styles.actionButton}
             >
               Process Kaggle files
@@ -668,11 +902,41 @@ export default function AIIntelligence({
         <p style={styles.note}>
           Required: Date, Store ID, Product ID, and Demand (or Units Sold).
           Inventory Level is optional; without complete inventory values,
-          stock risk and replenishment are unavailable. Uploads stay in
-          backend memory for this session and expire after inactivity.
+          stock risk and replenishment are unavailable. Generic CSV uploads
+          support up to{" "}
+          {uploadLimits?.max_rows?.toLocaleString("en-IN") || "the configured"}{" "}
+          rows; Kaggle sets use their supported file schemas. Processed uploads
+          stay active for this backend session and expire after inactivity.
         </p>
         {uploading && (
-          <div style={styles.loading}>Validating and preprocessing CSV...</div>
+          <div style={styles.loading}>
+            <div>
+              {uploadStage || "Uploading and processing dataset"} — {uploadProgress}%
+            </div>
+            <div
+              role="progressbar"
+              aria-label="Dataset upload and processing progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={uploadProgress}
+              style={{
+                height: 6,
+                marginTop: 8,
+                borderRadius: 4,
+                background: COLORS.border,
+                overflow: "hidden",
+              }}
+            >
+              <div
+                style={{
+                  width: `${uploadProgress}%`,
+                  height: "100%",
+                  background: COLORS.copper,
+                  transition: "width 180ms ease",
+                }}
+              />
+            </div>
+          </div>
         )}
         {uploadError && <div style={styles.warning}>{uploadError}</div>}
         {uploadNotice && <div style={styles.success}>{uploadNotice}</div>}
@@ -724,16 +988,26 @@ export default function AIIntelligence({
         </div>
       )}
 
-      {loading && (
+      {!datasetReady && (
+        <div style={styles.loading}>
+          Confirming the active dataset before requesting AI analysis...
+        </div>
+      )}
+
+      {datasetReady && loading && (
         <div style={styles.loading}>
           Loading AI analysis from your backend...
         </div>
       )}
 
+      {datasetReady && !loading && (
+        <>
       <div style={styles.metricGrid}>
         <MetricCard
           label="Selected Forecast Model"
-          value={titleCase(selectedModel)}
+          value={serviceErrors.performance && serviceErrors.forecast
+            ? "—"
+            : titleCase(selectedModel)}
           subtitle="Based on validation"
           accent={COLORS.copper}
         />
@@ -793,6 +1067,28 @@ export default function AIIntelligence({
                     strokeWidth={3}
                     dot={{ r: 3 }}
                   />
+                  {forecastRows.some(
+                    (item) => item.lower !== null && item.upper !== null
+                  ) && (
+                    <>
+                      <Line
+                        type="monotone"
+                        dataKey="lower"
+                        name="Forecast lower bound"
+                        stroke={COLORS.muted}
+                        strokeDasharray="4 4"
+                        dot={false}
+                      />
+                      <Line
+                        type="monotone"
+                        dataKey="upper"
+                        name="Forecast upper bound"
+                        stroke={COLORS.muted}
+                        strokeDasharray="4 4"
+                        dot={false}
+                      />
+                    </>
+                  )}
                 </LineChart>
               </ResponsiveContainer>
             </div>
@@ -835,6 +1131,12 @@ export default function AIIntelligence({
               <div>
                 <span style={styles.smallLabel}>Model used</span>
                 <strong>{titleCase(selectedModel)}</strong>
+              </div>
+              <div>
+                <span style={styles.smallLabel}>Forecast trend</span>
+                <strong>
+                  {titleCase(forecast?.forecast_trend || "Unavailable")}
+                </strong>
               </div>
             </div>
           </>
@@ -1030,41 +1332,60 @@ export default function AIIntelligence({
                   <th>Store</th>
                   <th>Estimated Current Stock</th>
                   <th>Average Daily Demand</th>
+                  <th>Coverage Days</th>
+                  <th>Risk Level</th>
+                  <th>Urgency</th>
                   <th>Recommended Reorder</th>
                 </tr>
               </thead>
               <tbody>
-                {replenishment.slice(0, 20).map((item, index) => (
-                  <tr key={`${item.product_id}-${item.store_id}-${index}`}>
-                    <td>{item.product_id || "—"}</td>
-                    <td>{item.store_id || "—"}</td>
-                    <td>
-                      {number(
-                        getValue(item, [
-                          "current_stock_estimate",
-                          "current_stock",
-                          "latest_stock",
-                        ])
-                      )}
-                    </td>
-                    <td>
-                      {number(
-                        getValue(item, [
-                          "average_daily_demand",
-                          "avg_daily_demand",
-                        ])
-                      )}
-                    </td>
-                    <td style={{ fontWeight: 700, color: COLORS.green }}>
-                      {number(
-                        getValue(item, [
-                          "recommended_reorder_quantity",
-                          "reorder_quantity",
-                        ])
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                {replenishment.slice(0, 20).map((item, index) => {
+                  const risk = String(
+                    getValue(item, ["risk_level"], "Unknown")
+                  ).toLowerCase();
+                  const urgency = {
+                    critical: "Immediate",
+                    high: "Urgent",
+                    medium: "Scheduled",
+                    low: "Routine",
+                    overstock: "No reorder",
+                  }[risk] || "Review";
+
+                  return (
+                    <tr key={`${item.product_id}-${item.store_id}-${index}`}>
+                      <td>{item.product_id || "—"}</td>
+                      <td>{item.store_id || "—"}</td>
+                      <td>
+                        {number(
+                          getValue(item, [
+                            "current_stock_estimate",
+                            "current_stock",
+                            "latest_stock",
+                          ])
+                        )}
+                      </td>
+                      <td>
+                        {number(
+                          getValue(item, [
+                            "average_daily_demand",
+                            "avg_daily_demand",
+                          ])
+                        )}
+                      </td>
+                      <td>{number(item.stock_coverage_days)}</td>
+                      <td>{titleCase(risk)}</td>
+                      <td>{urgency}</td>
+                      <td style={{ fontWeight: 700, color: COLORS.green }}>
+                        {number(
+                          getValue(item, [
+                            "recommended_reorder_quantity",
+                            "reorder_quantity",
+                          ])
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1090,7 +1411,9 @@ export default function AIIntelligence({
                   <th>Product</th>
                   <th>Store</th>
                   <th>Demand</th>
+                  <th>Expected Demand</th>
                   <th>Severity</th>
+                  <th>Explanation</th>
                 </tr>
               </thead>
               <tbody>
@@ -1114,6 +1437,14 @@ export default function AIIntelligence({
                       )}
                     </td>
                     <td>
+                      {number(
+                        getValue(item, [
+                          "expected_demand",
+                          "rolling_average",
+                        ], null)
+                      )}
+                    </td>
+                    <td>
                       {titleCase(
                         getValue(
                           item,
@@ -1122,6 +1453,7 @@ export default function AIIntelligence({
                         )
                       )}
                     </td>
+                    <td>{item.explanation || "Explanation unavailable."}</td>
                   </tr>
                 ))}
               </tbody>
@@ -1180,6 +1512,8 @@ export default function AIIntelligence({
       >
         {serviceErrors["weekly report"] ? (
           <EmptyState>{serviceErrors["weekly report"]}</EmptyState>
+        ) : reportsLoading ? (
+          <EmptyState>Loading weekly report for the active filters...</EmptyState>
         ) : weeklyReport ? (
           <>
             <p style={styles.note}>
@@ -1318,6 +1652,8 @@ export default function AIIntelligence({
       >
         {serviceErrors["monthly report"] ? (
           <EmptyState>{serviceErrors["monthly report"]}</EmptyState>
+        ) : reportsLoading ? (
+          <EmptyState>Loading monthly report for the active filters...</EmptyState>
         ) : monthlyReport ? (
           <>
             <p style={styles.note}>
@@ -1479,6 +1815,8 @@ export default function AIIntelligence({
         based on historical dataset records and are not live stock
         or real-time demand measurements.
       </div>
+        </>
+      )}
     </div>
   );
 }
