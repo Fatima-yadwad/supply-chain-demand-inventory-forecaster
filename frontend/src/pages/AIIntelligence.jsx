@@ -1253,7 +1253,8 @@ export default function AIIntelligence({
                 <tr>
                   <th>Product</th>
                   <th>Store</th>
-                  <th>Estimated Current Stock</th>
+                  <th>Latest Recorded Stock</th>
+                  <th>Stock Date</th>
                   <th>Average Daily Demand</th>
                   <th>Coverage Days</th>
                   <th>Risk</th>
@@ -1281,6 +1282,7 @@ export default function AIIntelligence({
                           ])
                         )}
                       </td>
+                      <td>{item.stock_date || "—"}</td>
                       <td>{number(item.average_daily_demand)}</td>
                       <td>
                         {number(item.stock_coverage_days)}
@@ -1330,7 +1332,8 @@ export default function AIIntelligence({
                 <tr>
                   <th>Product</th>
                   <th>Store</th>
-                  <th>Estimated Current Stock</th>
+                  <th>Latest Recorded Stock</th>
+                  <th>Stock Date</th>
                   <th>Average Daily Demand</th>
                   <th>Coverage Days</th>
                   <th>Risk Level</th>
@@ -1356,14 +1359,16 @@ export default function AIIntelligence({
                       <td>{item.product_id || "—"}</td>
                       <td>{item.store_id || "—"}</td>
                       <td>
-                        {number(
+                          {number(
                           getValue(item, [
                             "current_stock_estimate",
                             "current_stock",
                             "latest_stock",
-                          ])
-                        )}
-                      </td>
+                            "inventory_level",
+    ])
+  )}
+</td>
+<td>{item.latest_inventory_date || "—"}</td>
                       <td>
                         {number(
                           getValue(item, [
